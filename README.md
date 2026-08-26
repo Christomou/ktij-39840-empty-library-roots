@@ -1,46 +1,71 @@
-# KTIJ-39840 — Gradle libraries imported without class roots
+# KTIJ-39840 — a Gradle library imported with no class roots
 
-A fresh IntelliJ import registers project-level libraries with their
-coordinates intact but **no class roots**, so every module referencing them
-analyses without the jar. Gradle is unaffected: `./gradlew build` resolves the
-same coordinates to real, existing jars and compiles.
+A fresh IntelliJ import registers a project-level library with its coordinates
+intact but an empty `<CLASSES>` element. Every module referencing it then
+analyses without the jar. Gradle is unaffected — `./gradlew build` resolves the
+same coordinate to a real file.
 
-Two plugins have to be present together, and **neither alone reproduces it**:
+Two plugins have to be present together, and neither alone does it:
 
 - at least one module applying `com.android.kotlin.multiplatform.library`
 - at least one module applying `com.android.application`
 
-## The two branches
+## Measured here
 
-Both branches contain the identical 13 module directories. They differ by one
-line in `settings.gradle.kts`:
+| branch  | `include(":app0", ":app1")` | libraries with no class roots |
+|---------|-----------------------------|-------------------------------|
+| `main`  | absent                      | **0 of 23**                   |
+| `repro` | present                     | **1 of 23** — `org.jetbrains.kotlinx:kotlinx-coroutines-slf4j:1.10.2` |
 
-| branch  | `include(":app0", ":app1")` | expected |
-|---------|-----------------------------|----------|
-| `main`  | absent                      | every library has its jar |
-| `repro` | present                     | the shared `-jvm` libraries have no roots |
+Both numbers come from fresh imports of separate clones on IDEA 2026.2. The
+branches are one line of `settings.gradle.kts` apart; the `app0/` and `app1/`
+directories are identical on both.
 
-Modules:
+## Scale in a real project
 
-- `:shared` — Kotlin Multiplatform, `jvm()` plus an AGP-KMP `android { }` target, `ktor-client-core` in `commonMain`
-- `:android0..3` — Kotlin Multiplatform with AGP-KMP Android targets, depending on `:shared`
-- `:app0..1` — `com.android.application`
-- `:server0..5` — plain Kotlin JVM, using `ktor-server-core` and `:shared`
+This project loses one library. The private multi-module project this was found
+in loses **50**, including the entire `io.ktor:*-jvm` closure, which is what
+makes it visible as `Unresolved reference 'util'` on
+`io.ktor.util.logging.KtorSimpleLogger`, `Unresolved reference 'http'` on
+`io.ktor.http.ContentType`, and
+
+```
+Cannot access 'io.ktor.util.pipeline.Pipeline' which is a supertype of
+'io.ktor.server.application.Application'.
+```
+
+Each of those maps to a library with `"roots": []` in that project's
+`projectStructure/Libraries.json`. Same defect, wider blast radius. The
+attachments on the issue carry that file.
+
+## Which library gets hit
+
+In both projects the rootless library is one that a Kotlin Multiplatform
+module's `androidMain` references while the **same module's `jvmMain` does
+not**:
+
+- here, `kotlinx-coroutines-slf4j` is the only library in the project with that
+  profile, and it is the only one that loses its roots; every other library is
+  referenced by `commonMain`, `jvmMain` and `androidMain` alike, and keeps its jar
+- in the real project, `ktor-client-core-jvm` is referenced by one KMP module's
+  `androidMain` but not by that module's `jvmMain`, while two sibling KMP
+  modules reference it symmetrically
+
+That asymmetry is the best predictor we found of which coordinate breaks.
 
 ## Reproducing it
 
-**A fresh import is required.** Re-syncing a project that has already been
-imported *heals* the roots, and repeated re-syncs also accumulate stale library
-entries. Switching branch in an open window therefore shows nothing. Use two
-separate clones, each opened exactly once:
+**A fresh import is required.** Re-syncing an already-imported project *heals*
+the roots, so switching branch in an open window shows nothing. Use two clones,
+each opened exactly once:
 
 ```bash
 git clone -b main  <url> ktij-39840-clean
 git clone -b repro <url> ktij-39840-repro
 ```
 
-Open each directory in IntelliJ, let the Gradle import finish, then **close the
-window** — the model is flushed on close. Then, in each clone:
+Open each in IntelliJ, let the Gradle import finish, then **close the window** —
+the model is flushed on close. Then, in each clone:
 
 ```bash
 ./tools/count-empty-roots.py
@@ -53,33 +78,17 @@ It counts `<library>` entries whose `<CLASSES>` has no `<root>` child in
     external_build_system/project/libraries.xml
 ```
 
-Note that `libraries.xml` is rewritten only when the library *set* changes, so
-its timestamp never proves a sync happened.
-
-A broken entry looks like this:
+`libraries.xml` is rewritten only when the library *set* changes, so its
+timestamp never proves a sync happened. A broken entry looks like this:
 
 ```xml
-<library name="Gradle: io.ktor:ktor-utils-jvm:3.4.2">
-  <properties groupId="io.ktor" artifactId="ktor-utils-jvm" version="3.4.2" />
+<library name="Gradle: org.jetbrains.kotlinx:kotlinx-coroutines-slf4j:1.10.2">
+  <properties groupId="org.jetbrains.kotlinx" artifactId="kotlinx-coroutines-slf4j" version="1.10.2" />
   <CLASSES />          <!-- no jar -->
   <JAVADOC />
   <SOURCES />
 </library>
 ```
-
-## What it looks like in the editor
-
-The error names a supertype rather than anything in the source:
-
-```
-Cannot access 'io.ktor.util.pipeline.Pipeline' which is a supertype of
-'io.ktor.server.application.Application'. Check your module classpath for
-missing or conflicting dependencies.
-```
-
-The analyzer loads `Application` from `ktor-server-core-jvm`, which kept its
-jar, then follows the supertype chain into `ktor-utils-jvm`, which did not.
-`:server0..5` each contain an `Application.module()` that shows this.
 
 ## Mechanism
 
@@ -90,36 +99,26 @@ compete to define one.
 
 Under `com.android.kotlin.multiplatform.library`, KGP emits every `androidMain`
 dependency twice, once as `KOTLIN_COMPILE` and once as `KOTLIN_RUNTIME`, with
-identical coordinates. Measured with `resolveIdeDependencies` on the project
-this was found in:
+identical coordinates. Measured with `resolveIdeDependencies` on the real
+project: `androidMain` 30 coordinates, all 30 emitting both; `jvmMain` 36
+coordinates, none of them. Both entries carry a real jar path, and the
+duplication alone is harmless — the `main` branch here has it and imports
+cleanly. Only with a `com.android.application` module present does the collapse
+of those duplicates yield a library with no roots.
 
-```
-androidMain   30 coordinates,  30 emit both compile + runtime
-jvmMain       36 coordinates,   0 emit both
-```
-
-Both entries carry a real, existing jar path, so nothing upstream is missing
-the file — and the duplication on its own is harmless, since the `main` branch
-here has it and imports cleanly. Only when a `com.android.application` module
-is also present does the collapse of those duplicate entries yield a library
-with no roots.
-
-The remaining unknown is which side of that interaction drops the payload:
-whether the merge of same-named entries is last-writer-wins with one writer
-contributing a rootless placeholder, or whether the Android application import
-path registers the coordinate expecting to supply the file itself and the
-hand-off never happens.
+The open question is which side drops the payload: whether the merge of
+same-named entries is last-writer-wins with one writer contributing a rootless
+placeholder, or whether the Android application import path registers the
+coordinate expecting to supply the file itself and the hand-off never happens.
 
 ## Ruled out
 
-Each of these was tested and eliminated:
-
 - Stale IDE caches — a clean re-import reproduces exactly
-- The build itself — Gradle resolves every coordinate to a real jar
+- The build — Gradle resolves every coordinate to a real jar
 - Artifact transforms — outputs exist; most libraries resolve straight from `modules-2`
 - `org.gradle.configuration-cache`
 - The `LibraryDataService — Multiple project level libraries` warning, which fires in clean projects too
-- Project scale, iOS/JS/wasm targets in the shared module, and the exact Kotlin/AGP patch versions
+- iOS/JS/wasm targets on the shared module, and the exact Kotlin/AGP patch versions
 
 ## Environment
 
@@ -128,9 +127,8 @@ Gradle 9.7.1 · JDK 25 · ktor 3.4.2 · compileSdk 37
 
 ## Workarounds
 
-- **Exclude the `com.android.application` modules from the IDE project.** The
-  `main` branch here is exactly that. It can be a property-gated `include` in
-  `settings.gradle.kts`. The cost is that the Android apps cannot be built from
-  that window.
-- **Replace the Android-KMP library plugin** with `com.android.library` plus
-  `androidTarget()`, which eliminates the duplicate emission — deprecated.
+- **Keep the `com.android.application` modules out of the IDE project**, as the
+  `main` branch does. It can be a property-gated `include`. The cost is that the
+  Android apps cannot be built from that window.
+- **Use `com.android.library` with `androidTarget()`** instead of the AGP-KMP
+  library plugin, which removes the duplicate emission — deprecated.
