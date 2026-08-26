@@ -37,3 +37,4 @@ include(":server0", ":server1", ":server2", ":server3", ":server4", ":server5")
 // The com.android.application modules. Whether this one line is present is the
 // entire difference between the `main` and `repro` branches; the app0/ and
 // app1/ directories themselves are identical on both. See README.md.
+include(":app0", ":app1")
